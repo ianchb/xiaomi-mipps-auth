@@ -138,7 +138,9 @@ def current_attach_token():
             st = os.stat(path)
         except OSError:
             continue
-        return f"{os.path.basename(path)}:{st.st_dev}:{st.st_ino}:{st.st_ctime_ns}"
+        # Omit st_ino: sysfs inode numbers can drift after dentry reclaim
+        # while the same physical Type-C partner remains attached.
+        return f"{os.path.basename(path)}:{st.st_dev}:{st.st_ctime_ns}"
     return None
 
 
@@ -444,12 +446,32 @@ def wait_state(root, expected, timeout):
     raise UnsupportedChargerError(f"timed out waiting for VDM state {expected}, last={last}")
 
 
-def send_vdm(root, cmd, payload="null", timeout=2.0, wait=True, settle=0.0):
+def typec_role_is_host():
+    port = find_typec_port()
+    if not port:
+        return False
+    try:
+        role = read_node(port, "data_role")
+    except OSError:
+        return False
+    return role.startswith("[host]") or "[host]" in role.split()
+
+
+def send_vdm(root, cmd, payload="null", timeout=2.0, wait=True, settle=0.0,
+             resend=1):
     write_node(root, "request_vdm_cmd", f"{cmd},{payload}")
     if not wait:
         time.sleep(settle)
         return vdm_state(root)
-    state = wait_state(root, cmd, timeout)
+    try:
+        state = wait_state(root, cmd, timeout)
+    except UnsupportedChargerError as e:
+        # Stock batterysecret resends a timed-out VDM command once because
+        # some adapters occasionally leave the first request unanswered.
+        if not resend:
+            raise
+        print(f"warning: {e}; resending cmd {cmd}", file=sys.stderr)
+        return send_vdm(root, cmd, payload, timeout, wait, settle, resend - 1)
     if settle:
         time.sleep(settle)
         state = vdm_state(root)
@@ -505,8 +527,34 @@ def should_skip_pdo2(root):
     return len(pdo2) >= 8 and pdo2[:8] == "00000000"
 
 
+def recover_adapter_id(key_hex, challenge_hex, auth_hex, limit=0x10000):
+    # If ADSP leaves adapter_id empty or stale from a previous charger,
+    # verify whether a 16-bit Xiaomi adapter id matches the 128-bit cmd 5 HMAC.
+    auth_prefix = auth_hex.strip().lower()[:32]
+    if len(auth_prefix) != 32:
+        return None
+    try:
+        want = bytes.fromhex(auth_prefix)
+        inner = hmac.new(bytes.fromhex(key_hex),
+                         bytes.fromhex(challenge_hex),
+                         hashlib.sha256)
+    except ValueError:
+        return None
+
+    for candidate in range(1, limit):
+        h = inner.copy()
+        h.update(candidate.to_bytes(4, "big"))
+        if h.digest()[:16] == want:
+            return f"{candidate:08x}"
+    return None
+
+
 def auth_already_completed(root, state):
-    return state in (6, 7)
+    if state not in (6, 7):
+        return False
+    if os.path.exists(os.path.join(root, "pd_verifed")):
+        return pd_verified(root)
+    return True
 
 
 def print_status(root):
@@ -637,6 +685,10 @@ def main():
         print("MiPPS auth sequence already completed")
         print_status(root)
         notify_completed_charge(root, NOTIFICATION_STATE_FILE)
+        if args.once_per_attach:
+            latest_token = current_attach_token() or attach_token
+            if latest_token:
+                write_state_file(args.state_file, latest_token)
         return
 
     try:
@@ -644,9 +696,6 @@ def main():
         print(f"sysfs={root}")
         print(f"real_type={wait_real_type(root, args.timeout)}")
         print(f"seed_index={seed_index}")
-
-        if not args.no_data_role_swap:
-            ensure_typec_host(args.timeout)
 
         adapter_svid = current_adapter_svid(root)
         if adapter_svid is None:
@@ -665,26 +714,74 @@ def main():
 
         enable_battery_auth(root)
 
-        send_vdm(root, 1, timeout=args.timeout, settle=ANDROID_CMD_SETTLE[1])
-        send_vdm(root, 2, timeout=args.timeout, settle=ANDROID_CMD_SETTLE[2])
-        send_vdm(root, 3, timeout=args.timeout, settle=ANDROID_CMD_SETTLE[3])
+        # Probe UVDM without swapping the Type-C data role first: issuing a
+        # UCSI SET_UOR on sheng recreates port*-partner and re-triggers udev.
+        # Fall back to requesting host data role only if cmd 1 goes unanswered,
+        # preserving compatibility with chargers that require host role.
+        probe_timeout = min(args.timeout, 1.5)
+        try:
+            send_vdm(root, 1, timeout=probe_timeout,
+                     settle=ANDROID_CMD_SETTLE[1], resend=1)
+        except UnsupportedChargerError as e:
+            if args.no_data_role_swap or typec_role_is_host():
+                raise UnsupportedChargerError(str(e), terminal=True) from e
+            print("info: VDM cmd 1 timed out without role swap; requesting Type-C host role",
+                  file=sys.stderr)
+            if not ensure_typec_host(min(args.timeout, 2.0)):
+                raise UnsupportedChargerError(str(e), terminal=True) from e
+            try:
+                send_vdm(root, 1, timeout=probe_timeout,
+                         settle=ANDROID_CMD_SETTLE[1], resend=1)
+            except UnsupportedChargerError as e2:
+                raise UnsupportedChargerError(str(e2), terminal=True) from e2
+
+        send_vdm(root, 2, timeout=args.timeout, settle=ANDROID_CMD_SETTLE[2], resend=1)
+        send_vdm(root, 3, timeout=args.timeout, settle=ANDROID_CMD_SETTLE[3], resend=1)
         send_vdm(root, 4, SEEDS[seed_index], timeout=args.timeout,
-                 settle=ANDROID_CMD_SETTLE[4])
+                 settle=ANDROID_CMD_SETTLE[4], resend=1)
 
         challenge = secrets.token_hex(16)
         print(f"challenge={challenge}")
         _, auth = send_vdm(root, 5, challenge, timeout=args.timeout,
-                           settle=ANDROID_CMD_SETTLE[5])
+                           settle=ANDROID_CMD_SETTLE[5], resend=1)
 
         adapter_id = detect_adapter_id(root, args.timeout)
+        digest = None
+        pd_auth = False
+        if adapter_id:
+            digest = hmac.new(bytes.fromhex(KEYS[seed_index]),
+                              bytes.fromhex(challenge + adapter_id),
+                              hashlib.sha256).hexdigest()
+            pd_auth = auth.lower()[:32] == digest[:32]
+
+        if not pd_auth:
+            # Re-read once in case ADSP updated adapter_id slightly after cmd 5.
+            time.sleep(0.15)
+            refreshed_id = detect_adapter_id(root, 0.2)
+            if refreshed_id and refreshed_id != adapter_id:
+                adapter_id = refreshed_id
+                digest = hmac.new(bytes.fromhex(KEYS[seed_index]),
+                                  bytes.fromhex(challenge + adapter_id),
+                                  hashlib.sha256).hexdigest()
+                pd_auth = auth.lower()[:32] == digest[:32]
+
+        if not pd_auth:
+            recovered_id = recover_adapter_id(KEYS[seed_index], challenge, auth)
+            if recovered_id:
+                print(
+                    f"warning: recovered adapter_id={recovered_id} from cmd 5 HMAC "
+                    f"(sysfs reported {adapter_id or 'empty'})",
+                    file=sys.stderr)
+                adapter_id = recovered_id
+                digest = hmac.new(bytes.fromhex(KEYS[seed_index]),
+                                  bytes.fromhex(challenge + adapter_id),
+                                  hashlib.sha256).hexdigest()
+                pd_auth = True
+
         if not adapter_id:
             raise UnsupportedChargerError("adapter_id sysfs node did not report a valid adapter id",
                                           terminal=True)
 
-        digest = hmac.new(bytes.fromhex(KEYS[seed_index]),
-                          bytes.fromhex(challenge + adapter_id),
-                          hashlib.sha256).hexdigest()
-        pd_auth = auth.lower()[:32] == digest[:32]
         if not pd_auth:
             print(
                 f"adapter auth mismatch: seed_index={seed_index} adapter_id={adapter_id} "
@@ -697,7 +794,7 @@ def main():
                  settle=0.1)
         if pd_auth:
             try:
-                send_vdm(root, 8, digest[32:], timeout=args.timeout)
+                send_vdm(root, 8, digest[32:], timeout=args.timeout, resend=1)
                 print("reverse_auth=1")
             except UnsupportedChargerError as e:
                 print(f"warning: reverse_auth=0: {e}", file=sys.stderr)
@@ -715,12 +812,16 @@ def main():
         notify_completed_charge(root, NOTIFICATION_STATE_FILE, pd_auth)
     except UnsupportedChargerError as e:
         notify_completed_charge(root, NOTIFICATION_STATE_FILE)
-        if attach_token and e.terminal:
-            write_state_file(args.state_file, attach_token)
+        if args.once_per_attach and e.terminal:
+            latest_token = current_attach_token() or attach_token
+            if latest_token:
+                write_state_file(args.state_file, latest_token)
         raise
     else:
-        if attach_token:
-            write_state_file(args.state_file, attach_token)
+        if args.once_per_attach:
+            latest_token = current_attach_token() or attach_token
+            if latest_token:
+                write_state_file(args.state_file, latest_token)
 
 
 if __name__ == "__main__":
